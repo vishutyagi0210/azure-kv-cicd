@@ -40,13 +40,62 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Step 2: Login to Azure using service principal credentials
+      # Step 2: Validate AZURE_CREDENTIALS format before trying to log in
+      - name: Validate AZURE_CREDENTIALS format
+        run: |
+          echo "Checking AZURE_CREDENTIALS format..."
+          CREDS_JSON='${{ secrets.AZURE_CREDENTIALS }}'
+          
+          if [ -z "$CREDS_JSON" ]; then
+            echo "❌ ERROR: AZURE_CREDENTIALS secret is not set."
+            echo "Please create the AZURE_CREDENTIALS secret in GitHub Settings → Secrets → Actions."
+            exit 1
+          fi
+          
+          # Check if the required keys exist (using grep since jq might not be installed yet)
+          MISSING_KEYS=""
+          if ! echo "$CREDS_JSON" | grep -q '"clientId"'; then
+            MISSING_KEYS="$MISSING_KEYS clientId"
+          fi
+          if ! echo "$CREDS_JSON" | grep -q '"clientSecret"'; then
+            MISSING_KEYS="$MISSING_KEYS clientSecret"
+          fi
+          if ! echo "$CREDS_JSON" | grep -q '"tenantId"'; then
+            MISSING_KEYS="$MISSING_KEYS tenantId"
+          fi
+          
+          if [ -n "$MISSING_KEYS" ]; then
+            echo "❌ ERROR: AZURE_CREDENTIALS is missing the following required keys: $MISSING_KEYS"
+            echo ""
+            echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            echo "  COMMON CAUSE: You pasted the raw output from"
+            echo "  'az ad sp create-for-rbac' without renaming the keys."
+            echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            echo ""
+            echo "The Azure CLI outputs keys named: appId, password, tenant"
+            echo "But GitHub's azure/login action expects: clientId, clientSecret, tenantId"
+            echo ""
+            echo "FIX: Rename the keys in your AZURE_CREDENTIALS secret:"
+            echo "  appId     → clientId"
+            echo "  password  → clientSecret"
+            echo "  tenant    → tenantId"
+            echo ""
+            echo "Your AZURE_CREDENTIALS should look like this (all on one line):"
+            echo '{"clientId":"YOUR-APP-ID","clientSecret":"YOUR-PASSWORD","tenantId":"YOUR-TENANT","subscriptionId":"YOUR-SUB-ID"}'
+            echo ""
+            echo "See README.md Step 3 for full instructions."
+            exit 1
+          fi
+          
+          echo "✅ AZURE_CREDENTIALS format looks correct."
+
+      # Step 3: Login to Azure using service principal credentials
       - name: Login to Azure
         uses: azure/login@v2
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
 
-      # Step 3: Determine the Key Vault name
+      # Step 4: Determine the Key Vault name
       # Use workflow_dispatch input if provided, otherwise fall back to KV_NAME secret
       - name: Determine Key Vault name
         id: kv-info
@@ -65,7 +114,7 @@ jobs:
             echo "Using Key Vault name from KV_NAME secret: $KV_NAME"
           fi
 
-      # Step 4: Read and parse secrets-map.json
+      # Step 5: Read and parse secrets-map.json
       - name: Read secrets-map.json
         id: read-secrets-map
         run: |
@@ -88,7 +137,7 @@ jobs:
           
           echo "Successfully read secrets-map.json"
 
-      # Step 5: Sync each secret from GitHub to Key Vault
+      # Step 6: Sync each secret from GitHub to Key Vault
       - name: Sync secrets to Key Vault
         id: sync-secrets
         env:
@@ -181,13 +230,13 @@ jobs:
             exit 1
           fi
 
-      # Step 6: Logout from Azure
+      # Step 7: Logout from Azure
       - name: Logout from Azure
         if: always()
         run: |
           az logout || true
 
-      # Step 7: Post-sync summary (always runs)
+      # Step 8: Post-sync summary (always runs)
       - name: Display Sync Summary
         run: |
           echo ""

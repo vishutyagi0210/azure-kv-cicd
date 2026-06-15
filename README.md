@@ -113,26 +113,55 @@ az ad sp create-for-rbac \
 }
 ```
 
-**Copy this entire JSON output** — you'll paste it into GitHub in the next step!
+**Copy that JSON output** — but **DON'T paste it into GitHub yet!** There's an important step first.
 
 ---
 
 #### 🎯 What exactly are "Azure credentials"?
 
-That JSON you just copied **IS** your `AZURE_CREDENTIALS`. It's not your Microsoft password. It's not something you download from a website. It's a special login card (Service Principal) that GitHub will use to talk to Azure.
+That JSON you just copied is your **raw Service Principal**. But GitHub's `azure/login` action expects the keys to have **different names**.
 
-Here's what each field means:
+Here's what `az ad sp create-for-rbac` gives you vs what GitHub expects:
 
-| Field | Real name | What it is |
-|-------|-----------|------------|
-| `appId` | Client ID | The "username" for the robot account |
-| `password` | Client Secret | The "password" for the robot account |
-| `tenant` | Tenant ID | The building where your Azure account lives |
+| What `az` outputs | What GitHub expects | What it means |
+|-------------------|---------------------|---------------|
+| `appId` | `clientId` | The "username" for the robot account |
+| `password` | `clientSecret` | The "password" for the robot account |
+| `tenant` | `tenantId` | The building where your Azure account lives |
 
-When you paste this into GitHub Secrets, it will look like this (all on one line):
+**You MUST rename the keys before pasting into GitHub.**
+
+---
+
+#### ✏️ Step 3b: Rename the keys (IMPORTANT!)
+
+Take the JSON from Step 3 and change the key names. Here's the **CORRECT format**:
 
 ```json
-{"appId":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","password":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","tenant":"yyyyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy"}
+{
+  "clientId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "clientSecret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "tenantId": "yyyyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy",
+  "subscriptionId": "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"
+}
+```
+
+**What changed:**
+- `appId` → `clientId`
+- `password` → `clientSecret`
+- `tenant` → `tenantId`
+- Added `subscriptionId` (get it from Step 2)
+
+**Common mistake:** Pasting the raw `az` output directly. If you do that, you'll get this error:
+
+```
+Error: Not all parameters are provided in 'creds'. Double-check if all keys are defined: 'clientId', 'clientSecret', 'tenantId'
+```
+
+✅ **When you paste into GitHub Secrets, it must look like this (all on one line):**
+
+```json
+{"clientId":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","clientSecret":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","tenantId":"yyyyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy","subscriptionId":"zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"}
 ```
 
 **That's it!** That's your "Azure credentials" for GitHub. 🎉
