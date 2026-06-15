@@ -1,0 +1,205 @@
+# =============================================================================
+# Azure Key Vault Secret Sync Workflow
+# =============================================================================
+# This workflow synchronizes secrets from GitHub Secrets to Azure Key Vault.
+#
+# PURPOSE:
+#   - Safely copies secrets defined in secrets-map.json from GitHub to Azure
+#   - Only SET/UPDATE secrets - NEVER deletes existing secrets in Key Vault
+#   - Supports selective sync via manual workflow_dispatch trigger
+#
+# USAGE:
+#   1. Ensure AZURE_CREDENTIALS secret is set (Azure service principal credentials)
+#   2. Ensure KV_NAME secret is set (fallback Key Vault name if not provided as input)
+#   3. Add GitHub secrets for each entry in secrets-map.json (e.g., KV_SYNC_ADMIN_PASSWORD)
+#   4. Add corresponding entries to secrets-map.json mapping github_secret_name to kv_secret_name
+#   5. Go to Actions > "Sync Secrets to Key Vault" > Run workflow
+#   6. Optionally specify a Key Vault name (defaults to KV_NAME secret if empty)
+#
+# NOTE: This workflow is non-destructive - it only sets/updates secrets, never deletes them.
+# =============================================================================
+
+name: Sync Secrets to Key Vault
+
+on:
+  workflow_dispatch:
+    inputs:
+      keyvault_name:
+        description: 'Azure Key Vault name (leave empty to use KV_NAME secret)'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  sync-secrets:
+    name: Sync GitHub Secrets to Azure Key Vault
+    runs-on: ubuntu-latest
+
+    steps:
+      # Step 1: Checkout repository to access secrets-map.json
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Step 2: Login to Azure using service principal credentials
+      - name: Login to Azure
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      # Step 3: Determine the Key Vault name
+      # Use workflow_dispatch input if provided, otherwise fall back to KV_NAME secret
+      - name: Determine Key Vault name
+        id: kv-info
+        run: |
+          if [ -n "${{ inputs.keyvault_name }}" ]; then
+            echo "keyvault_name=${{ inputs.keyvault_name }}" >> $GITHUB_OUTPUT
+            echo "Using Key Vault name from workflow input: ${{ inputs.keyvault_name }}"
+          else
+            KV_NAME="${{ secrets.KV_NAME }}"
+            if [ -z "$KV_NAME" ]; then
+              echo "ERROR: No Key Vault name provided and KV_NAME secret is not set."
+              echo "Please either provide keyvault_name as workflow input or set KV_NAME secret."
+              exit 1
+            fi
+            echo "keyvault_name=$KV_NAME" >> $GITHUB_OUTPUT
+            echo "Using Key Vault name from KV_NAME secret: $KV_NAME"
+          fi
+
+      # Step 4: Read and parse secrets-map.json
+      - name: Read secrets-map.json
+        id: read-secrets-map
+        run: |
+          if [ ! -f "secrets-map.json" ]; then
+            echo "ERROR: secrets-map.json not found in repository root."
+            exit 1
+          fi
+          
+          # Validate JSON structure
+          if ! command -v jq &> /dev/null; then
+            echo "Installing jq for JSON parsing..."
+            sudo apt-get update && sudo apt-get install -y jq
+          fi
+          
+          # Verify the JSON has the expected structure
+          if ! jq -e '.secrets' secrets-map.json > /dev/null 2>&1; then
+            echo "ERROR: secrets-map.json must contain a 'secrets' array."
+            exit 1
+          fi
+          
+          echo "Successfully read secrets-map.json"
+
+      # Step 5: Sync each secret from GitHub to Key Vault
+      - name: Sync secrets to Key Vault
+        id: sync-secrets
+        env:
+          # Pass ALL GitHub secrets as a single JSON object to the shell.
+          # GitHub Actions automatically masks secret values in logs.
+          SECRETS_JSON: ${{ toJson(secrets) }}
+        run: |
+          set -e
+          
+          KEYVAULT_NAME="${{ steps.kv-info.outputs.keyvault_name }}"
+          SYNC_COUNT=0
+          SKIP_COUNT=0
+          ERROR_COUNT=0
+          
+          echo "==============================================="
+          echo "Starting Key Vault sync for: $KEYVAULT_NAME"
+          echo "==============================================="
+          echo ""
+          
+          # Get the number of secrets to sync from secrets-map.json
+          SECRET_COUNT=$(jq '.secrets | length' secrets-map.json)
+          echo "Found $SECRET_COUNT secret(s) to process"
+          echo ""
+          
+          if [ "$SECRET_COUNT" -eq 0 ]; then
+            echo "No secrets found in secrets-map.json. Nothing to sync."
+            echo "sync_count=0" >> $GITHUB_OUTPUT
+            echo "skip_count=0" >> $GITHUB_OUTPUT
+            echo "error_count=0" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          
+          # Loop through each entry in secrets-map.json (0-based index)
+          for i in $(seq 0 $((SECRET_COUNT - 1))); do
+            GITHUB_SECRET=$(jq -r ".secrets[$i].github_secret_name" secrets-map.json)
+            KV_SECRET=$(jq -r ".secrets[$i].kv_secret_name" secrets-map.json)
+            
+            echo "---"
+            echo "Processing: GitHub secret '$GITHUB_SECRET' -> KV '$KV_SECRET'"
+            
+            # Extract the specific secret value from the JSON blob
+            # We use jq with --arg to safely look up the key by name.
+            SECRET_VALUE=$(echo "$SECRETS_JSON" | jq -r --arg name "$GITHUB_SECRET" '.[$name] // empty')
+            
+            # Check if the GitHub secret exists (non-empty and not the literal string "null")
+            if [ "$SECRET_VALUE" == "null" ] || [ -z "$SECRET_VALUE" ]; then
+              echo "⚠️  WARNING: GitHub secret '$GITHUB_SECRET' not found or empty. Skipping."
+              SKIP_COUNT=$((SKIP_COUNT + 1))
+              continue
+            fi
+            
+            echo "Setting secret '$KV_SECRET' in Key Vault '$KEYVAULT_NAME'..."
+            
+            # Write secret value to a temp file to safely handle special characters (quotes, newlines, etc.)
+            echo -n "$SECRET_VALUE" > /tmp/secret_value.txt
+            
+            if az keyvault secret set \
+              --vault-name "$KEYVAULT_NAME" \
+              --name "$KV_SECRET" \
+              --file /tmp/secret_value.txt \
+              --output none 2>&1; then
+              echo "✅ '$KV_SECRET' synced successfully"
+              SYNC_COUNT=$((SYNC_COUNT + 1))
+            else
+              echo "❌ ERROR: Failed to set '$KV_SECRET' in Key Vault"
+              ERROR_COUNT=$((ERROR_COUNT + 1))
+            fi
+            
+            # Clean up temp file immediately
+            rm -f /tmp/secret_value.txt
+            echo ""
+          done
+          
+          echo "==============================================="
+          echo "Sync Summary:"
+          echo "  ✅ Successfully synced: $SYNC_COUNT"
+          echo "  ⚠️  Skipped (missing in GitHub): $SKIP_COUNT"
+          echo "  ❌ Errors: $ERROR_COUNT"
+          echo "==============================================="
+          
+          # Set outputs for the final summary step
+          echo "sync_count=$SYNC_COUNT" >> $GITHUB_OUTPUT
+          echo "skip_count=$SKIP_COUNT" >> $GITHUB_OUTPUT
+          echo "error_count=$ERROR_COUNT" >> $GITHUB_OUTPUT
+          
+          # Fail the job if any secret encountered a real error (but missing secrets = just skip)
+          if [ "$ERROR_COUNT" -gt 0 ]; then
+            echo ""
+            echo "⚠️  WARNING: Some secrets failed to sync. Review errors above."
+            exit 1
+          fi
+
+      # Step 6: Logout from Azure
+      - name: Logout from Azure
+        if: always()
+        run: |
+          az logout || true
+
+      # Step 7: Post-sync summary (always runs)
+      - name: Display Sync Summary
+        run: |
+          echo ""
+          echo "=============================================="
+          echo "  KEY VAULT SYNC WORKFLOW COMPLETED"
+          echo "=============================================="
+          echo ""
+          echo "Target Key Vault: ${{ steps.kv-info.outputs.keyvault_name }}"
+          echo "Secrets synced: ${{ steps.sync-secrets.outputs.sync_count }}"
+          echo "Secrets skipped: ${{ steps.sync-secrets.outputs.skip_count }}"
+          echo "Errors: ${{ steps.sync-secrets.outputs.error_count }}"
+          echo ""
+          echo "IMPORTANT: This workflow only SET/UPDATE secrets."
+          echo "It NEVER deletes secrets from Key Vault."
+          echo "=============================================="
